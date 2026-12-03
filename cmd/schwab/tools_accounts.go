@@ -39,7 +39,7 @@ type ordersIn struct {
 	AccountHash     string `json:"accountHash,omitempty" jsonschema:"Encrypted account hash; omit to list orders for all accounts"`
 	FromEnteredTime string `json:"fromEnteredTime,omitempty" jsonschema:"Start time, ISO-8601 like 2024-01-31T00:00:00.000Z; default 30 days ago"`
 	ToEnteredTime   string `json:"toEnteredTime,omitempty" jsonschema:"End time, ISO-8601 like 2024-01-31T23:59:59.000Z; default now"`
-	MaxResults      *int   `json:"maxResults,omitempty" jsonschema:"Max orders to return (Schwab default 3000)"`
+	MaxResults      *int   `json:"maxResults,omitempty" jsonschema:"Max orders to return (Schwab default 3000, max 5000)"`
 	Status          string `json:"status,omitempty" jsonschema:"One of AWAITING_PARENT_ORDER, AWAITING_CONDITION, AWAITING_STOP_CONDITION, AWAITING_MANUAL_REVIEW, ACCEPTED, AWAITING_UR_OUT, PENDING_ACTIVATION, QUEUED, WORKING, REJECTED, PENDING_CANCEL, CANCELED, PENDING_REPLACE, REPLACED, FILLED, EXPIRED, NEW, AWAITING_RELEASE_TIME, PENDING_ACKNOWLEDGEMENT, PENDING_RECALL, UNKNOWN"`
 }
 
@@ -74,7 +74,8 @@ type replaceIn struct {
 
 // cappedOrderTypes can never fill worse than their limit price. Other types
 // (MARKET, STOP, TRAILING_STOP, ...) fill at whatever the market is when they execute.
-var cappedOrderTypes = []string{"LIMIT", "STOP_LIMIT", "TRAILING_STOP_LIMIT", "LIMIT_ON_CLOSE", "NET_DEBIT", "NET_CREDIT", "NET_ZERO"}
+// LIMIT_ON_CLOSE and TRAILING_STOP_LIMIT are left out: they get no price band check, so any limit would pass.
+var cappedOrderTypes = []string{"LIMIT", "STOP_LIMIT", "NET_DEBIT", "NET_CREDIT", "NET_ZERO"}
 
 // quoteCheckTimeout bounds the pre-order quote request.
 const quoteCheckTimeout = 5 * time.Second
@@ -123,11 +124,19 @@ func checkOrder(ctx context.Context, c *Client, order map[string]any, cfg Config
 	if err := json.Unmarshal(b, &top); err != nil {
 		return fmt.Errorf("order not sent: cannot read order: %w", err)
 	}
-	// An OCO wrapper has no orderType of its own; its children are the real orders.
-	orders := []orderShape{top}
-	if top.OrderType == "" && len(top.ChildOrderStrategies) > 0 {
-		orders = top.ChildOrderStrategies
+	// An OCO wrapper has no orderType of its own; its children are the real orders, however deep.
+	var orders []orderShape
+	var unwrap func(o orderShape)
+	unwrap = func(o orderShape) {
+		if o.OrderType != "" || len(o.ChildOrderStrategies) == 0 {
+			orders = append(orders, o)
+			return
+		}
+		for _, ch := range o.ChildOrderStrategies {
+			unwrap(ch)
+		}
 	}
+	unwrap(top)
 	// all is every order in the tree; wrappers (no orderType, only children) are skipped.
 	var all []orderShape
 	var walk func(o orderShape)
@@ -147,6 +156,16 @@ func checkOrder(ctx context.Context, c *Client, order map[string]any, cfg Config
 			return fmt.Errorf("order not sent: orderType %q can fill at any price; use a LIMIT-type order, "+
 				"or set SCHWAB_ALLOW_MARKET_ORDERS=true", o.OrderType)
 		}
+		// Without legs an order would skip every per-leg check below.
+		if len(o.OrderLegCollection) == 0 {
+			return errors.New("order not sent: every order needs orderLegCollection")
+		}
+		// Schwab drops the sign and prices the order at the absolute value.
+		for _, n := range []json.Number{o.Price, o.StopPrice} {
+			if f, err := n.Float64(); err == nil && f < 0 {
+				return fmt.Errorf("order not sent: negative price %s", n)
+			}
+		}
 		for _, l := range o.OrderLegCollection {
 			// The price checks pick the quote side by this prefix, so anything else would be misread as a sell.
 			if !strings.HasPrefix(l.Instruction, "BUY") && !strings.HasPrefix(l.Instruction, "SELL") {
@@ -162,8 +181,10 @@ func checkOrder(ctx context.Context, c *Client, order map[string]any, cfg Config
 	}
 
 	// A slow quote is stale by the time the order goes out.
-	// ponytail: if the token hits its 60s refresh point during this window, the order request
-	// still waits on one OAuth round trip after the check; refresh with a wider skew here if that matters.
+	// A token refresh must not eat into (or be cut off by) the quote window.
+	if _, err := c.Auth.Token(ctx); err != nil {
+		return fmt.Errorf("order not sent: %w", err)
+	}
 	qctx, cancel := context.WithTimeout(ctx, quoteCheckTimeout)
 	defer cancel()
 	raw, err := c.get(qctx, "/marketdata/v1/quotes", url.Values{"symbols": {strings.Join(symbols, ",")}})
@@ -226,7 +247,9 @@ func checkOrder(ctx context.Context, c *Client, order map[string]any, cfg Config
 				default:
 					return fmt.Errorf("order not sent: unsupported stopType %q", o.StopType)
 				}
-				if !slices.ContainsFunc(basis, func(p float64) bool { return buy && p >= stop || !buy && p <= stop }) {
+				// A zero price means no data (e.g. no trade today), not a price below the stop.
+				basis = slices.DeleteFunc(basis, func(p float64) bool { return p <= 0 })
+				if len(basis) > 0 && !slices.ContainsFunc(basis, func(p float64) bool { return buy && p >= stop || !buy && p <= stop }) {
 					continue
 				}
 			}
@@ -310,7 +333,7 @@ func registerAccountTools(s *mcp.Server, c *Client, cfg Config) {
 		})
 
 	add(s, &mcp.Tool{Name: "get_orders", Annotations: readOnly(),
-		Description: "List orders for one account, or all accounts when accountHash is omitted. Defaults to the last 30 days."},
+		Description: "List orders for one account, or all accounts when accountHash is omitted. Defaults to the last 30 days; Schwab rejects ranges over 1 year."},
 		func(ctx context.Context, in ordersIn) ([]byte, error) {
 			in.FromEnteredTime = orDefault(in.FromEnteredTime, month)
 			in.ToEnteredTime = orDefault(in.ToEnteredTime, 0)
