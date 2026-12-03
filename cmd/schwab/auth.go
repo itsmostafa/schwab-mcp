@@ -55,12 +55,31 @@ type Auth struct {
 	Cfg      Config
 	TokenURL string
 
-	mu  sync.Mutex // guards tok and token file access in this process
-	tok *token
+	mu       sync.Mutex // guards tok, rejected and token file access in this process
+	tok      *token
+	rejected string // access token Schwab answered with 401; never handed out again
 
 	loginMu  sync.Mutex // guards background login state
 	loginURL string     // set while a background login is running
-	loginErr error      // last background login failure, returned once
+	loginErr error      // last background login failure, shown by Status
+	login    *loginRun  // the running background login, nil when none
+}
+
+// loginRun lets tool calls wait for a background login they started or joined.
+type loginRun struct {
+	done   chan struct{} // closed when the login ends
+	err    error         // the login's result, set before done is closed
+	opened bool          // browser opened for it; guarded by Auth.loginMu
+}
+
+// wait returns the login's result, or ctx's error if ctx ends first.
+func (r *loginRun) wait(ctx context.Context) error {
+	select {
+	case <-r.done:
+		return r.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func NewAuth(cfg Config) *Auth {
@@ -71,7 +90,7 @@ func NewAuth(cfg Config) *Auth {
 func (a *Auth) Token(ctx context.Context) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.tok.fresh() {
+	if a.tok.fresh() && a.tok.AccessToken != a.rejected {
 		return a.tok.AccessToken, nil
 	}
 
@@ -90,7 +109,7 @@ func (a *Auth) Token(ctx context.Context) (string, error) {
 		return "", err
 	}
 	a.tok = t
-	if t.fresh() {
+	if t.fresh() && t.AccessToken != a.rejected {
 		return t.AccessToken, nil
 	}
 	if t.RefreshToken == "" || !time.Now().Before(t.RefreshExpiresAt) {
@@ -117,7 +136,42 @@ func (a *Auth) Token(ctx context.Context) (string, error) {
 	return nt.AccessToken, nil
 }
 
-// Login starts the OAuth callback listener and returns the URL to open.
+// reject marks an access token Schwab refused (revoked, or replaced by a login elsewhere),
+// so the next Token call reloads the file or refreshes instead of returning it again.
+func (a *Auth) reject(accessToken string) {
+	a.mu.Lock()
+	a.rejected = accessToken
+	a.mu.Unlock()
+}
+
+// Status describes the login state for the auth_status tool. It never includes token values.
+// It reads the saved expiry only, so it cannot see a token Schwab revoked early.
+func (a *Auth) Status() string {
+	var lines []string
+	t, err := a.load()
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		lines = append(lines, "Not logged in: call login.")
+	case err != nil:
+		lines = append(lines, "Cannot read the saved login ("+err.Error()+"): call login.")
+	case t.RefreshToken == "" || !time.Now().Before(t.RefreshExpiresAt):
+		lines = append(lines, "Login expired at "+t.RefreshExpiresAt.Format(time.RFC3339)+": call login.")
+	default:
+		lines = append(lines, fmt.Sprintf("Logged in. The Schwab login expires at %s (in %s); access tokens refresh automatically until then. Call login to renew it for another 7 days.",
+			t.RefreshExpiresAt.Format(time.RFC3339), time.Until(t.RefreshExpiresAt).Round(time.Minute)))
+	}
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	if a.loginURL != "" {
+		lines = append(lines, "A login is waiting for browser approval at: "+a.loginURL)
+	}
+	if a.loginErr != nil {
+		lines = append(lines, "The last login attempt failed: "+a.loginErr.Error())
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Login starts the OAuth callback listener and returns the URL to open; callers open it.
 // done receives nil on success, or the failure; it is sent exactly once.
 func (a *Auth) Login(ctx context.Context) (authURL string, done <-chan error, err error) {
 	cb, err := url.Parse(a.Cfg.CallbackURL)
@@ -217,37 +271,49 @@ func (a *Auth) Login(ctx context.Context) (authURL string, done <-chan error, er
 		ch <- err
 	}()
 
-	openBrowser(authURL)
 	return authURL, ch, nil
 }
 
-// StartLogin runs Login in the background for the MCP tool.
-// A running login returns its URL; a failed one returns its error once.
+// StartLogin runs Login in the background for the login tool and opens the browser.
+// A running login returns its URL; otherwise a new one starts, whatever the last one did.
 func (a *Auth) StartLogin() (authURL string, err error) {
+	authURL, _, err = a.startLogin(true)
+	return authURL, err
+}
+
+// startLogin is StartLogin returning the run to wait on. A URL elicitation passes open=false,
+// because the client opens the URL once the user agrees.
+func (a *Auth) startLogin(open bool) (authURL string, run *loginRun, err error) {
 	a.loginMu.Lock()
 	defer a.loginMu.Unlock()
 	if a.loginURL != "" {
-		return a.loginURL, nil
-	}
-	if err := a.loginErr; err != nil {
-		a.loginErr = nil
-		return "", fmt.Errorf("previous login failed: %w; call login again", err)
+		if open && !a.login.opened {
+			openBrowser(a.loginURL)
+			a.login.opened = true
+		}
+		return a.loginURL, a.login, nil
 	}
 	authURL, done, err := a.Login(context.Background())
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	a.loginURL = authURL
+	if open {
+		openBrowser(authURL)
+	}
+	run = &loginRun{done: make(chan struct{}), opened: open}
+	a.loginURL, a.loginErr, a.login = authURL, nil, run
 	go func() {
 		err := <-done
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "schwab: login:", err)
 		}
 		a.loginMu.Lock()
-		a.loginURL, a.loginErr = "", err
+		a.loginURL, a.loginErr, a.login = "", err, nil
 		a.loginMu.Unlock()
+		run.err = err
+		close(run.done)
 	}()
-	return authURL, nil
+	return authURL, run, nil
 }
 
 // finishLogin exchanges the authorization code and saves the token.
@@ -301,7 +367,8 @@ func (a *Auth) exchange(ctx context.Context, form url.Values) (*token, int, erro
 	var r struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int64  `json:"expires_in"`
+		// Schwab has sent this as a string; json.Number reads both forms.
+		ExpiresIn json.Number `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("token response: %w", err)
@@ -309,10 +376,14 @@ func (a *Auth) exchange(ctx context.Context, form url.Values) (*token, int, erro
 	if r.AccessToken == "" {
 		return nil, resp.StatusCode, errors.New("token response: missing access_token")
 	}
+	secs, _ := r.ExpiresIn.Int64()
+	if secs <= 0 {
+		secs = 1800 // Schwab's access token lifetime, for a reply that omits it
+	}
 	return &token{
 		AccessToken:  r.AccessToken,
 		RefreshToken: r.RefreshToken,
-		ExpiresAt:    time.Now().Add(time.Duration(r.ExpiresIn) * time.Second),
+		ExpiresAt:    time.Now().Add(time.Duration(secs) * time.Second),
 	}, resp.StatusCode, nil
 }
 

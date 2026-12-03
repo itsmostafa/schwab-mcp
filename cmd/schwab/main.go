@@ -190,7 +190,8 @@ func serve(ctx context.Context) error {
 		return err
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "schwab", Version: version}, &mcp.ServerOptions{
-		Instructions: "Account tools take accountHash: call get_account_numbers first to get each account's hashValue.",
+		Instructions: "Account tools take accountHash: call get_account_numbers first to get each account's hashValue. " +
+			"The Schwab login lasts 7 days: auth_status shows when it expires and login renews it.",
 	})
 	c := &Client{
 		BaseURL: "https://api.schwabapi.com",
@@ -212,6 +213,7 @@ func login(ctx context.Context) error {
 	}
 	fmt.Println("Open this URL and approve access (accept the self-signed certificate warning):")
 	fmt.Println(authURL)
+	openBrowser(authURL)
 	if err := <-done; err != nil {
 		return err
 	}
