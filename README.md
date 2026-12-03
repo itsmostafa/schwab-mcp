@@ -111,7 +111,7 @@ schwab login
 
 Open the printed URL and approve access. Schwab then redirects to `https://127.0.0.1:8182/callback`, which is served by `schwab` with a self-signed certificate, so the browser shows a certificate warning. Click through it (for example "Advanced" then "Proceed"). The token is saved to `SCHWAB_TOKEN_FILE`.
 
-Schwab refresh tokens last 7 days, so log in again about once a week. From a desktop client with no terminal, ask the agent to call the `login` tool: it returns the URL, and you retry the request after approving.
+Schwab refresh tokens last 7 days, so log in again about once a week. From a desktop client with no terminal, ask the agent to call the `login` tool: it returns the URL, and you retry the request after approving. The `login` tool also works while you are still logged in, to renew the 7 days early, and `auth_status` shows when the current login expires. If your client supports MCP URL elicitation, it instead asks you to open the Schwab login page when a request needs it, and the request finishes on its own once you approve.
 
 ### 5. Add to your MCP client
 
@@ -178,7 +178,7 @@ Resting limits (a buy below the ask, a sell above the bid) always pass. Multi-le
 
 | Area | Tools |
 |---|---|
-| Auth | `login` |
+| Auth | `login`, `auth_status` |
 | Accounts | `get_account_numbers`, `get_accounts`, `get_account`, `get_user_preference` |
 | Orders | `get_orders`, `get_order`, `preview_order`, and with trading enabled `place_order`, `replace_order`, `cancel_order` |
 | Transactions | `get_transactions`, `get_transaction` |

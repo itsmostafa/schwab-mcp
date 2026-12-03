@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -274,6 +275,7 @@ func TestOrderPriceCheck(t *testing.T) {
 		quote: `{"AAPL":{"realtime":true,"quote":{"bidPrice":99.9,"askPrice":100,"lastPrice":100}},
 			"SLOW":{"realtime":false,"quote":{"bidPrice":10,"askPrice":10.1}},
 			"DEAD":{"realtime":true,"quote":{"bidPrice":0,"askPrice":0}},
+			"NOLAST":{"realtime":true,"quote":{"bidPrice":10,"askPrice":10.5,"lastPrice":0}},
 			"GAP":{"realtime":true,"quote":{"bidPrice":100.9,"askPrice":101,"lastPrice":99,"mark":100.95}}}`,
 	}
 	strict := session(t, fake, Config{AllowTrading: true, MaxPriceDeviationBps: 50})
@@ -284,6 +286,8 @@ func TestOrderPriceCheck(t *testing.T) {
 		delete(o, "price")
 		return o
 	}
+	limitOnClose := limitOrder("BUY", "AAPL", 999)
+	limitOnClose["orderType"] = "LIMIT_ON_CLOSE"
 	stopLimit := func(instruction, symbol, stopType string, stop, limit float64) map[string]any {
 		o := limitOrder(instruction, symbol, limit)
 		o["orderType"], o["stopPrice"], o["stopType"] = "STOP_LIMIT", stop, stopType
@@ -323,6 +327,11 @@ func TestOrderPriceCheck(t *testing.T) {
 		{"market blocked", strict, market("MARKET"), "can fill at any price"},
 		{"stop blocked", strict, market("STOP"), "can fill at any price"},
 		{"market allowed", loose, market("MARKET"), ""},
+		// LIMIT_ON_CLOSE gets no price band check, so a far-off limit acts like market-on-close.
+		{"limit-on-close blocked", strict, limitOnClose, "can fill at any price"},
+		{"limit-on-close allowed", loose, limitOnClose, ""},
+		{"trailing stop-limit blocked", strict, market("TRAILING_STOP_LIMIT"), "can fill at any price"},
+		{"trailing stop-limit allowed", loose, market("TRAILING_STOP_LIMIT"), ""},
 		{"OCO hides market child", strict, map[string]any{"orderStrategyType": "OCO",
 			"childOrderStrategies": []any{limitOrder("SELL", "AAPL", 120), market("MARKET")}}, "can fill at any price"},
 		{"bracket hides stop child", strict, bracket(limitOrder("SELL", "AAPL", 120), market("STOP")), "can fill at any price"},
@@ -337,6 +346,13 @@ func TestOrderPriceCheck(t *testing.T) {
 		{"exchange instruction", strict, limitOrder("EXCHANGE", "AAPL", 100), "unsupported instruction"},
 		{"bracket child bad instruction", strict, bracket(limitOrder("SEL", "AAPL", 120)), "unsupported instruction"},
 		{"option buy to open", strict, limitOrder("BUY_TO_OPEN", "AAPL", 100.4), ""},
+		{"negative price", strict, limitOrder("BUY", "AAPL", -105), "negative price"},
+		{"nested OCO child crosses ask", strict, map[string]any{"orderStrategyType": "OCO", "childOrderStrategies": []any{
+			map[string]any{"orderStrategyType": "OCO", "childOrderStrategies": []any{limitOrder("BUY", "AAPL", 999)}}}}, "crosses the live market"},
+		{"order without legs", strict, map[string]any{"orderType": "LIMIT", "price": 1,
+			"childOrderStrategies": []any{limitOrder("BUY", "AAPL", 999)}}, "needs orderLegCollection"},
+		// NOLAST has not traded today: a zero last price must not count as below the stop.
+		{"sell stop-limit with no last trade rests", strict, stopLimit("SELL", "NOLAST", "", 8, 7.8), ""},
 	} {
 		fake.mu.Lock()
 		n := len(fake.reqs)
@@ -524,5 +540,113 @@ func TestErrorsRedactAccountHash(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "SECRETHASH") || strings.Contains(err.Error(), "outcome unknown") != tc.unknown {
 			t.Errorf("%s %s: err %v", tc.method, tc.path, err)
 		}
+	}
+}
+
+// A 401 reloads or refreshes the token once; reads retry rate limits and gateway errors; order changes never retry.
+func init() { retryDelay = time.Millisecond }
+
+func TestRetryAndReauth(t *testing.T) {
+	var mu sync.Mutex
+	var reqs []string
+	status := map[string]int{} // path -> status served once
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		reqs = append(reqs, r.Method+" "+r.URL.Path+" "+tok)
+		if tok != "new" {
+			http.Error(w, "expired", http.StatusUnauthorized)
+			return
+		}
+		if st := status[r.URL.Path]; st != 0 {
+			delete(status, r.URL.Path)
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, "busy", st)
+			return
+		}
+		w.Write([]byte(`{}`))
+	}))
+	defer api.Close()
+	oauth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A string expires_in must still give a usable lifetime.
+		w.Write([]byte(`{"access_token":"new","refresh_token":"r2","expires_in":"1800"}`))
+	}))
+	defer oauth.Close()
+
+	a := NewAuth(Config{TokenFile: filepath.Join(t.TempDir(), "token.json")})
+	a.TokenURL = oauth.URL
+	// Schwab revoked "old" early: by its saved expiry it is still fresh.
+	old := &token{AccessToken: "old", RefreshToken: "r1", ExpiresAt: time.Now().Add(time.Hour), RefreshExpiresAt: time.Now().Add(time.Hour)}
+	if err := a.save(old); err != nil {
+		t.Fatal(err)
+	}
+	a.tok = old
+	c := &Client{BaseURL: api.URL, Auth: a, HTTP: api.Client()}
+
+	// An order is not re-sent after a 401: the refresh could outlast checkOrder's quote.
+	if _, _, err := c.do(t.Context(), http.MethodPost, "/trader/v1/accounts/H1/orders", nil, map[string]any{}); err == nil ||
+		!strings.Contains(err.Error(), "not executed") || strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("order after 401: %v", err)
+	}
+	if _, err := c.get(t.Context(), "/marketdata/v1/quotes", nil); err != nil {
+		t.Fatalf("GET after rejected order: %v", err)
+	}
+	if !a.tok.fresh() {
+		t.Fatalf("string expires_in gave expiry %v", a.tok.ExpiresAt)
+	}
+	status["/marketdata/v1/quotes"] = http.StatusTooManyRequests
+	if _, err := c.get(t.Context(), "/marketdata/v1/quotes", nil); err != nil {
+		t.Fatalf("GET after 429: %v", err)
+	}
+	status["/trader/v1/accounts/H1/orders"] = http.StatusServiceUnavailable
+	if _, _, err := c.do(t.Context(), http.MethodPost, "/trader/v1/accounts/H1/orders", nil, map[string]any{}); err == nil ||
+		!strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("order after 503: %v", err)
+	}
+	// An order ID of "previewOrder" is still a cancel, not a preview.
+	status["/trader/v1/accounts/H1/orders/previewOrder"] = http.StatusServiceUnavailable
+	if _, _, err := c.do(t.Context(), http.MethodDelete, "/trader/v1/accounts/H1/orders/previewOrder", nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("cancel previewOrder after 503: %v", err)
+	}
+	if _, err := c.get(t.Context(), "/trader/v1/accounts/", nil); err == nil || !strings.Contains(err.Error(), "invalid ID") {
+		t.Fatalf("empty account hash: %v", err)
+	}
+	want := []string{
+		"POST /trader/v1/accounts/H1/orders old", "GET /marketdata/v1/quotes new",
+		"GET /marketdata/v1/quotes new", "GET /marketdata/v1/quotes new",
+		"POST /trader/v1/accounts/H1/orders new",
+		"DELETE /trader/v1/accounts/H1/orders/previewOrder new",
+	}
+	if !slices.Equal(reqs, want) {
+		t.Errorf("requests:\n got %q\nwant %q", reqs, want)
+	}
+}
+
+func TestAuthStatusAndRelogin(t *testing.T) {
+	openBrowser = func(string) {}
+	// A free port: the background listener outlives the test.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	a := NewAuth(Config{AppKey: "key", CallbackURL: "https://" + ln.Addr().String() + "/cb", TokenFile: filepath.Join(t.TempDir(), "token.json")})
+	if got := a.Status(); !strings.HasPrefix(got, "Not logged in") {
+		t.Errorf("no token: %q", got)
+	}
+	if err := a.save(&token{AccessToken: "SECRET-A", RefreshToken: "SECRET-R", RefreshExpiresAt: time.Now().Add(48 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	// A failed earlier attempt must not block the next login.
+	a.loginErr = errors.New("timed out")
+	u, err := a.StartLogin()
+	if err != nil || u == "" {
+		t.Fatalf("StartLogin after a failure: %q, %v", u, err)
+	}
+	got := a.Status()
+	if !strings.HasPrefix(got, "Logged in.") || !strings.Contains(got, "in 48h0m0s") || !strings.Contains(got, u) || strings.Contains(got, "SECRET") {
+		t.Errorf("status: %q", got)
 	}
 }
