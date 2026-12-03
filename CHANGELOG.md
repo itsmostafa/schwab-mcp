@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.4](https://github.com/itsmostafa/schwab-mcp/compare/v0.2.3...v0.2.4) (2026-12-03)
+
+
+### Features
+
+* **auth:** prompt for Schwab login in place and add auth_status ([91e0fc1](https://github.com/itsmostafa/schwab-mcp/commit/91e0fc15e3c2257fc7594fd394a5d62570e486b1))
+* **auth:** prompt for Schwab login in place and harden the client ([f8c90db](https://github.com/itsmostafa/schwab-mcp/commit/f8c90dbd237571bbdb3259d317f7e9c073868ed0))
+
+
+### Bug Fixes
+
+* **client:** recover from 401s and retry transient read failures ([e10031f](https://github.com/itsmostafa/schwab-mcp/commit/e10031f49fcb8d58af2f6845352f82912224acd1))
+* **orders:** close gaps in the pre-order price check ([536f3e5](https://github.com/itsmostafa/schwab-mcp/commit/536f3e586079d7e3adc8801f1db8840f8fa7d14f))
+
+
+### Miscellaneous Chores
+
+* release 0.2.4 ([b7dda36](https://github.com/itsmostafa/schwab-mcp/commit/b7dda3618f15521db87eac6a69a4edeec1b229bf))
+
 ## [0.2.3](https://github.com/itsmostafa/schwab-mcp/compare/v0.2.1...v0.2.3) (2026-09-16)
 
 
